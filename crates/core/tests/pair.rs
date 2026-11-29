@@ -6235,6 +6235,18 @@ fn an_overflowing_skipped_key_cache_does_not_break_the_session() {
     pump(&mut alice, &mut bob, 1_000, effects);
     assert_eq!(inbox(&bob, &alice), vec!["здравствуй".to_string()]);
 
+    // **Алиса здесь — собеседник из сборки, которая §8.5 не знает.**
+    // Своей отправкой такого потока больше не собрать: на тысячном
+    // сообщении ядро сменит сессию полным рукопожатием, и кэш
+    // пропущенных ключей (предел 2000) не наполнится никогда. А вот
+    // от чужой сборки такой поток приехать может — и выдержать его
+    // обязаны мы, а не она. Пороги поднимаются поэтому только у Алисы:
+    // у Боба, который здесь и проверяется, они обычные.
+    alice.set_rekey_policy(ratatosk_crypto::handshake::RekeyPolicy {
+        max_age_ms: u64::MAX,
+        max_messages: u64::MAX,
+    });
+
     // Алиса пишет много, а провод молчит: кадры собираются, но не доставляются.
     // Ровно так выглядит долгий офлайн получателя.
     let total = MAX_SKIPPED_PER_SESSION + 60;
@@ -10254,4 +10266,357 @@ fn a_link_coming_up_makes_the_half_downloaded_file_ask_again() {
         answered += back.iter().filter(|e| matches!(e, Effect::Send { .. })).count();
     }
     assert!(answered > 0, "на просьбу о кусках отправитель обязан ответить кадрами");
+}
+
+// --- Перерукопожатие §8.5 -------------------------------------------------
+//
+// Правило целиком — в `engine/rekey.rs`; проверки здесь стерегут три
+// условия спеки и одно решение, которым они исполнены: сессия не отнимается,
+// а начинается новое рукопожатие.
+
+/// Семь суток из §8.5, повторённые числом нарочно.
+///
+/// Взяв порог у `RekeyPolicy`, проверка подняла бы его вместе с кодом
+/// и смолчала бы о том, что восстановление после компрометации стало
+/// дольше обещанного §14.
+const SEVEN_DAYS_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+/// Тысяча сообщений из §8.5 — тем же правилом, что и семь суток.
+const THOUSAND_MESSAGES: usize = 1_000;
+
+/// Кадр рукопожатия (§8.3) или кадр установленной сессии.
+///
+/// Разбирается **заголовок**, а не угадывается по длине: `Header::decode`
+/// требует ровно свои восемнадцать байт, и кормить его целым кадром
+/// нельзя — он откажет. Отказ здесь означает негодный кадр, и это находка,
+/// а не повод промолчать: молчаливый фильтр однажды отверг **все** кадры
+/// подряд, и проверка прошла ни на чём.
+fn frame_is_handshake(frame: &[u8]) -> bool {
+    let head = frame.get(..ratatosk_wire::HEADER_LEN).expect("кадр короче заголовка");
+    ratatosk_wire::Header::decode(head).expect("заголовок обязан разбираться").is_handshake()
+}
+
+/// Сколько среди эффектов кадров **рукопожатия** (§8.3).
+fn handshake_frames(effects: &[Effect]) -> usize {
+    effects
+        .iter()
+        .filter(|effect| match effect {
+            Effect::Send { frame, .. } => frame_is_handshake(frame),
+            _ => false,
+        })
+        .count()
+}
+
+/// Сколько среди эффектов кадров, запечатанных установленной сессией.
+fn sealed_frames(effects: &[Effect]) -> usize {
+    effects
+        .iter()
+        .filter(|effect| match effect {
+            Effect::Send { frame, .. } => !frame_is_handshake(frame),
+            _ => false,
+        })
+        .count()
+}
+
+/// Поднимает обоим локальную сеть и делает их слышимыми друг для друга.
+fn hear_each_other(alice: &mut Node, bob: &mut Node, now_ms: u64) {
+    use ratatosk_proto::Transport;
+    let (alice_ik, bob_ik) = (alice.own_card().ik, bob.own_card().ik);
+    for (node, peer) in [(&mut *alice, bob_ik), (&mut *bob, alice_ik)] {
+        node.step(
+            now_ms,
+            Input::Command(Command::SetTransportEnabled {
+                transport: Transport::Lan,
+                enabled: true,
+            }),
+        )
+        .expect("локальная сеть включается");
+        node.step(now_ms, Input::TransportReady { transport: Transport::Lan })
+            .expect("сеть поднялась");
+        node.step(now_ms, Input::SeenOnLan { peer_ik: peer }).expect("объявление опознано");
+    }
+}
+
+#[test]
+fn a_session_older_than_seven_days_brings_a_fresh_handshake() {
+    // §8.5, первое условие. До этой правки столбец `established_ms` лежал
+    // в базе и не читался никем: сессия жила, пока её не вытеснит разрыв
+    // или новое рукопожатие, то есть сколько угодно долго.
+    use ratatosk_proto::Transport;
+    let (mut alice, mut bob) = (node(1, "alice"), node(2, "bob"));
+    introduce(&mut alice, &mut bob);
+    let bob_ik = bob.own_card().ik;
+
+    let effects = send_text(&mut alice, &bob, 1_000, "первое");
+    pump(&mut alice, &mut bob, 1_000, effects);
+    let first = alice.session_for(&bob_ik, Transport::Onion).expect("сессия установилась");
+
+    // Ещё не срок: день спустя та же сессия, и рукопожатия нет.
+    let effects = send_text(&mut alice, &bob, 1_000 + SEVEN_DAYS_MS / 7, "на следующий день");
+    assert_eq!(handshake_frames(&effects), 0, "до срока рукопожатию взяться неоткуда");
+    pump(&mut alice, &mut bob, 1_000 + SEVEN_DAYS_MS / 7, effects);
+    assert_eq!(
+        alice.session_for(&bob_ik, Transport::Onion),
+        Some(first),
+        "сессия моложе семи суток меняться не обязана"
+    );
+
+    // А теперь срок вышел.
+    let later = 1_000 + SEVEN_DAYS_MS;
+    let effects = send_text(&mut alice, &bob, later, "через неделю");
+    assert_eq!(handshake_frames(&effects), 1, "семь суток прошло — ждём рукопожатия");
+    // **И сообщение при этом уехало**, а не осталось ждать новых ключей:
+    // §8.5 начинает рукопожатие, а не отнимает сессию.
+    assert!(sealed_frames(&effects) > 0, "сообщение обязано уехать тем же шагом");
+
+    pump(&mut alice, &mut bob, later, effects);
+    let second = alice.session_for(&bob_ik, Transport::Onion).expect("новая сессия встала");
+    assert_ne!(first, second, "после семи суток обязана быть другая сессия");
+    assert_eq!(
+        inbox(&bob, &alice),
+        vec!["первое".to_string(), "на следующий день".to_string(), "через неделю".to_string()],
+        "смена ключей не имеет права потерять ни одного сообщения"
+    );
+}
+
+#[test]
+fn a_thousand_sent_messages_bring_a_fresh_handshake() {
+    // §8.5, второе условие. Счётчик здесь — тот же, что защищает от
+    // повторного использования позиции ретчета, и до этой правки он
+    // не ограничивал ничего.
+    use ratatosk_proto::Transport;
+    let (mut alice, mut bob) = (node(1, "alice"), node(2, "bob"));
+    introduce(&mut alice, &mut bob);
+    let bob_ik = bob.own_card().ik;
+
+    let effects = send_text(&mut alice, &bob, 1_000, "первое");
+    pump(&mut alice, &mut bob, 1_000, effects);
+    let first = alice.session_for(&bob_ik, Transport::Onion).expect("сессия установилась");
+
+    // Первое сообщение уже ушло этой сессией, поэтому до порога остаётся
+    // на одно меньше. Провод намеренно молчит: проверяется счётчик
+    // **отправленного**, а не доставка.
+    let mut handshakes = 0;
+    for i in 1..THOUSAND_MESSAGES - 1 {
+        let effects = send_text(&mut alice, &bob, 2_000 + i as u64, &format!("письмо {i}"));
+        handshakes += handshake_frames(&effects);
+    }
+    // Девятьсот девяносто девять — ещё не тысяча. Граница проверяется
+    // с обеих сторон нарочно: проверка, которая смотрит только «после»,
+    // прошла бы и у реализации, меняющей ключи когда вздумается.
+    assert_eq!(handshakes, 0, "до тысячи сообщений сессия меняться не обязана");
+    assert_eq!(alice.session_for(&bob_ik, Transport::Onion), Some(first), "и сессия всё та же");
+
+    // А это — тысячное.
+    let effects = send_text(&mut alice, &bob, 9_000, "тысячное");
+    assert_eq!(handshake_frames(&effects), 1, "тысяча отправленных — ждём рукопожатия");
+    // И оно уехало прежней сессией, а не осталось ждать новых ключей.
+    assert!(sealed_frames(&effects) > 0, "тысячное сообщение обязано уехать");
+
+    pump(&mut alice, &mut bob, 9_000, effects);
+    assert_ne!(
+        alice.session_for(&bob_ik, Transport::Onion),
+        Some(first),
+        "после тысячи обязана быть другая сессия"
+    );
+}
+
+#[test]
+fn meeting_in_the_same_network_brings_a_fresh_handshake() {
+    // §8.5, третье условие: обе стороны одновременно доступны прямым
+    // каналом. Условие самое дешёвое и единственное, требующее знать
+    // о собеседнике **сейчас**, — поэтому и считается по слышимости.
+    use ratatosk_proto::Transport;
+    let (mut alice, mut bob) = (node(1, "alice"), node(2, "bob"));
+    introduce(&mut alice, &mut bob);
+    let bob_ik = bob.own_card().ik;
+
+    // Встреча первая: сессия рождается в ней и ею же меняться не обязана.
+    hear_each_other(&mut alice, &mut bob, 1_000);
+    let effects = send_text(&mut alice, &bob, 1_100, "привет вблизи");
+    pump(&mut alice, &mut bob, 1_100, effects);
+    let first = alice.session_for(&bob_ik, Transport::Lan).expect("сессия в локальной сети");
+
+    // Разошлись: тишина дольше срока соседства гасит слышимость.
+    let apart = 1_100 + NEARBY_TTL * 3;
+
+    // Встреча вторая. Объявление ловится, и правило §8.5 обязано начать
+    // рукопожатие **тем же шагом**: условия спрашиваются после разбора
+    // входа, иначе встречу заметил бы только следующий шаг.
+    let heard = alice.step(apart, Input::SeenOnLan { peer_ik: bob_ik }).expect("объявление");
+    assert_eq!(handshake_frames(&heard), 1, "встретились заново — §8.5 велит сменить ключи");
+
+    pump(&mut alice, &mut bob, apart, heard);
+    let second = alice.session_for(&bob_ik, Transport::Lan).expect("новая сессия встала");
+    assert_ne!(first, second, "после новой встречи обязана быть другая сессия");
+
+    // И переписка после этого живёт.
+    let effects = send_text(&mut alice, &bob, apart + 100, "снова рядом");
+    pump(&mut alice, &mut bob, apart + 100, effects);
+    assert_eq!(inbox(&bob, &alice), vec!["привет вблизи".to_string(), "снова рядом".to_string()]);
+}
+
+#[test]
+fn a_meeting_that_goes_on_does_not_handshake_on_every_message() {
+    // Вторая половина третьего условия, и без неё первая вредна:
+    // «обе стороны доступны» верно на **каждом** сообщении в локальной
+    // сети, и прямое чтение спеки означало бы полное рукопожатие перед
+    // каждым словом. Отсюда «раз за встречу» (`Heard::since`).
+    use ratatosk_proto::Transport;
+    let (mut alice, mut bob) = (node(1, "alice"), node(2, "bob"));
+    introduce(&mut alice, &mut bob);
+    let bob_ik = bob.own_card().ik;
+
+    hear_each_other(&mut alice, &mut bob, 1_000);
+    let effects = send_text(&mut alice, &bob, 1_100, "первое");
+    pump(&mut alice, &mut bob, 1_100, effects);
+    let session = alice.session_for(&bob_ik, Transport::Lan).expect("сессия в локальной сети");
+
+    // Разговор продолжается, объявления продолжают приходить — перерыва
+    // в слышимости нет, значит встреча та же.
+    let mut handshakes = 0;
+    for i in 0..5 {
+        let at = 1_200 + i * (NEARBY_TTL / 2);
+        let seen = alice.step(at, Input::SeenOnLan { peer_ik: bob_ik }).expect("объявление");
+        handshakes += handshake_frames(&seen);
+        let effects = send_text(&mut alice, &bob, at + 1, &format!("слово {i}"));
+        handshakes += handshake_frames(&effects);
+        pump(&mut alice, &mut bob, at + 1, effects);
+    }
+
+    assert_eq!(handshakes, 0, "внутри одной встречи рукопожатие второй раз не нужно");
+    assert_eq!(
+        alice.session_for(&bob_ik, Transport::Lan),
+        Some(session),
+        "и сессия обязана остаться той же"
+    );
+}
+
+#[test]
+fn a_receipt_still_goes_out_in_the_session_that_is_due_to_change() {
+    // **Решение, из которого §8.5 здесь сделан так, а не иначе.**
+    // Сперва сработавшее условие отправляло сессию на покой: отправлять
+    // нельзя, принимать можно. Это уронило три проверки, и по делу:
+    // квитанция о прочтении рукопожатия не начинает нарочно (§9.4), и
+    // первое «прочитано» после смены ключей пропадало бы молча.
+    //
+    // Поэтому правило начинает рукопожатие, а прежняя сессия работает,
+    // пока новая не встанет, — и вот это здесь и стережётся.
+    use ratatosk_proto::Transport;
+    let (mut alice, mut bob) = (node(1, "alice"), node(2, "bob"));
+    introduce(&mut alice, &mut bob);
+
+    // Боб пишет Алисе — у Алисы появляется и сессия, и чужое сообщение.
+    let effects = send_text(&mut bob, &alice, 1_000, "прочти меня");
+    pump(&mut bob, &mut alice, 1_000, effects);
+    assert_eq!(inbox(&alice, &bob), vec!["прочти меня".to_string()]);
+
+    // Семь суток спустя Алиса открывает чат. Тем же шагом §8.5 велит
+    // сменить ключи — и квитанция всё равно обязана уехать.
+    let chat = Engine::<MemoryStore>::chat_id_for(&bob.own_card().ik);
+    let msg_id = alice.store().messages(&chat, 10, None).unwrap()[0].msg_id;
+    let later = 1_000 + SEVEN_DAYS_MS;
+    let effects = alice
+        .step(later, Input::Command(Command::MarkRead { chat, up_to: msg_id }))
+        .expect("отметка о прочтении");
+
+    assert_eq!(handshake_frames(&effects), 1, "семь суток прошло — ключи меняются");
+    assert!(
+        sealed_frames(&effects) > 0,
+        "а квитанция обязана уехать прежней сессией, а не пропасть"
+    );
+    // И она действительно доезжает.
+    let events = pump(&mut alice, &mut bob, later, effects);
+    assert!(
+        events.iter().any(|event| matches!(event, Event::StatusChanged { .. })),
+        "собеседник обязан узнать, что прочитано: {events:?}"
+    );
+    let _ = alice.session_for(&bob.own_card().ik, Transport::Onion);
+}
+
+#[test]
+fn a_message_sealed_before_the_rekey_still_opens_after_it() {
+    // Почему прежняя сессия уходит на покой, а не в небытие. Кадр,
+    // запечатанный до смены ключей, может быть ещё в пути — по почте
+    // до суток. Удали мы сессию сразу, он отбросился бы как «неизвестная
+    // сессия», и отправитель не узнал бы об этом никогда: квитанций
+    // у почты нет (§9.4).
+    let (mut alice, mut bob) = (node(1, "alice"), node(2, "bob"));
+    introduce(&mut alice, &mut bob);
+
+    let effects = send_text(&mut alice, &bob, 1_000, "первое");
+    pump(&mut alice, &mut bob, 1_000, effects);
+
+    // Кадр снимается с провода и **не доставляется**: так выглядит письмо,
+    // уехавшее на сервер.
+    let held: Vec<(ratatosk_proto::Transport, Vec<u8>)> =
+        send_text(&mut alice, &bob, 2_000, "письмо в пути")
+            .into_iter()
+            .filter_map(|effect| match effect {
+                Effect::Send { via, frame, .. } => Some((via, frame)),
+                _ => None,
+            })
+            .collect();
+    assert!(!held.is_empty(), "письмо обязано было уехать");
+
+    // Семь суток спустя ключи меняются у обоих.
+    let later = 2_000 + SEVEN_DAYS_MS;
+    let effects = send_text(&mut alice, &bob, later, "после смены ключей");
+    pump(&mut alice, &mut bob, later, effects);
+
+    // И только теперь приезжает придержанное письмо.
+    for (via, frame) in held {
+        bob.step(later + 10, Input::Received { via, frame }).expect("приём придержанного кадра");
+    }
+    assert!(
+        inbox(&bob, &alice).contains(&"письмо в пути".to_string()),
+        "письмо, запечатанное до смены ключей, обязано открыться: {:?}",
+        inbox(&bob, &alice)
+    );
+}
+
+#[test]
+fn only_the_lower_key_starts_a_rekey_both_sides_are_due_for() {
+    // **Зачинщик у симметричных условий один, и это не оптимизация.**
+    // Возраст сессии верен у обеих сторон с точностью до секунды:
+    // `established_ms` у них общий. Начни рукопожатие обе разом — они
+    // скрестятся, каждая сторона установит по две новых сессии, и реестр
+    // вытеснит сразу два поколения; кадр, запечатанный до смены ключей
+    // и ещё не доехавший, после этого не открывается (по почте он может
+    // ехать сутки). Так и упала
+    // `a_message_sealed_before_the_rekey_still_opens_after_it`, пока
+    // зачинщика не выбирали.
+    //
+    // Выбор — по ключу: меньший начинает. Договариваться об этом не надо,
+    // и считается он одинаково на обеих сторонах.
+    let (mut alice, mut bob) = (node(1, "alice"), node(2, "bob"));
+    introduce(&mut alice, &mut bob);
+    let (alice_ik, bob_ik) = (alice.own_card().ik, bob.own_card().ik);
+
+    let effects = send_text(&mut alice, &bob, 1_000, "первое");
+    pump(&mut alice, &mut bob, 1_000, effects);
+
+    // Семь суток спустя оба пишут одновременно. Условие верно у обоих.
+    let later = 1_000 + SEVEN_DAYS_MS;
+    let from_alice = send_text(&mut alice, &bob, later, "раз");
+    let from_bob = send_text(&mut bob, &alice, later, "два");
+
+    let (lower, upper) = if alice_ik < bob_ik {
+        (handshake_frames(&from_alice), handshake_frames(&from_bob))
+    } else {
+        (handshake_frames(&from_bob), handshake_frames(&from_alice))
+    };
+    assert_eq!(lower, 1, "меньший ключ обязан начать смену");
+    assert_eq!(upper, 0, "больший — обязан промолчать и дождаться чужого рукопожатия");
+
+    // И оба сообщения доезжают, а сессия у обоих становится новой и **одной
+    // и той же**: разойдись она — переписка умирала бы молча.
+    pump_both(&mut alice, &mut bob, later, from_alice, from_bob);
+    assert!(inbox(&bob, &alice).contains(&"раз".to_string()), "сообщение Алисы доехало");
+    assert!(inbox(&alice, &bob).contains(&"два".to_string()), "сообщение Боба доехало");
+    assert_eq!(
+        alice.session_for(&bob_ik, ratatosk_proto::Transport::Onion),
+        bob.session_for(&alice_ik, ratatosk_proto::Transport::Onion),
+        "у обеих сторон обязана остаться одна и та же отправляющая сессия"
+    );
 }

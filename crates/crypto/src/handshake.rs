@@ -286,16 +286,58 @@ impl Default for RekeyPolicy {
     }
 }
 
+/// Какое из условий §8.5 сработало.
+///
+/// Нужно не для отчётности. Два условия из трёх **симметричны**: возраст
+/// сессии и встреча верны у обеих сторон одновременно и с точностью
+/// до секунды, — а третье нет: счётчик отправленного у каждого свой.
+/// Разница эта стоит сессии: начни рукопожатие обе стороны разом, они
+/// скрестятся, каждая сторона установит по две новых сессии, и реестр
+/// вытеснит сразу два поколения. Кадр, запечатанный до смены ключей
+/// и ещё не доехавший, после этого не открывается — а по почте он может
+/// ехать сутки. Поэтому у симметричных условий зачинщик выбирается
+/// заранее, и выбирает его вызывающий (`engine/rekey.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RekeyReason {
+    /// Сессии больше семи суток. Условие симметричное: `established_ms`
+    /// у сторон один и тот же.
+    Age,
+    /// Отправлено не меньше тысячи сообщений. Условие **своё**: у каждой
+    /// стороны свой счётчик отправки, и у собеседника он может быть пуст.
+    Messages,
+    /// Обе стороны одновременно доступны прямым каналом. Условие
+    /// симметричное: встреча у обоих одна.
+    Meeting,
+}
+
 impl RekeyPolicy {
-    /// Пора ли переустанавливать сессию.
+    /// Пора ли переустанавливать сессию — и по какому условию.
     ///
     /// `both_online_direct` — третье условие §8.5: обе стороны одновременно
     /// доступны прямым каналом. Оно самое дешёвое и потому проверяется первым.
     #[must_use]
+    pub fn due(
+        &self,
+        session: &Session,
+        now_ms: u64,
+        both_online_direct: bool,
+    ) -> Option<RekeyReason> {
+        if both_online_direct {
+            return Some(RekeyReason::Meeting);
+        }
+        if now_ms.saturating_sub(session.established_ms) >= self.max_age_ms {
+            return Some(RekeyReason::Age);
+        }
+        if session.send.counter() >= self.max_messages {
+            return Some(RekeyReason::Messages);
+        }
+        None
+    }
+
+    /// Пора ли переустанавливать сессию.
+    #[must_use]
     pub fn should_rekey(&self, session: &Session, now_ms: u64, both_online_direct: bool) -> bool {
-        both_online_direct
-            || now_ms.saturating_sub(session.established_ms) >= self.max_age_ms
-            || session.send.counter() >= self.max_messages
+        self.due(session, now_ms, both_online_direct).is_some()
     }
 }
 
@@ -904,6 +946,22 @@ mod tests {
             s.send.next();
         }
         assert!(policy.should_rekey(&s, 0, false));
+    }
+
+    #[test]
+    fn each_condition_names_itself() {
+        // Имя условия — не отчётность: по нему решают, кто начинает
+        // рукопожатие. Перепутай симметричное со своим — и скрестившиеся
+        // рукопожатия унесут поколение сессий (`RekeyReason`).
+        let policy = RekeyPolicy::default();
+        let mut s = session(Role::Initiator, 0);
+        assert_eq!(policy.due(&s, 0, true), Some(RekeyReason::Meeting), "встреча");
+        assert_eq!(policy.due(&s, policy.max_age_ms, false), Some(RekeyReason::Age), "возраст");
+        assert_eq!(policy.due(&s, 0, false), None, "ничего не наступило");
+        for _ in 0..policy.max_messages {
+            s.send.next();
+        }
+        assert_eq!(policy.due(&s, 0, false), Some(RekeyReason::Messages), "счётчик");
     }
 
     #[test]

@@ -51,7 +51,7 @@ pub use error::{CryptoError, Result};
 pub use file::{FileId, FileKey};
 pub use handshake::{
     Accepted, Admission, HandshakeOutcome, HandshakeReplayGuard, Initiator, PendingHandshake,
-    RekeyPolicy, Responder, Role, Session,
+    RekeyPolicy, RekeyReason, Responder, Role, Session,
 };
 pub use identity::{Identity, PublicIdentity};
 pub use kdf::Key32;

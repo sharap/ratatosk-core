@@ -838,9 +838,31 @@ fn a_read_receipt_is_not_re_sent_after_a_restart() {
 
     let effects =
         engine.step(3_000, Input::Command(Command::MarkRead { chat, up_to: msg_id })).unwrap();
+    // Запрещается **квитанция**, а не всякий кадр, и различать их пришлось
+    // после §8.5: сессия поднята с диска, собеседник услышан только что —
+    // значит встреча новая, и правило перерукопожатия законно шлёт первый
+    // кадр рукопожатия (`session_id = 0`). Проверка «эффектов нет вовсе»
+    // запрещала бы заодно и его, то есть стерегла бы больше, чем обещает
+    // её имя.
+    let receipts: Vec<_> = effects
+        .iter()
+        .filter(|effect| match effect {
+            ratatosk_core::Effect::Send { frame, .. } => {
+                // Разбирается ровно заголовок: `decode` требует свои
+                // восемнадцать байт и на целом кадре отказывает. С `is_ok_and`
+                // на целом кадре фильтр отверг бы **все** кадры, и проверка
+                // прошла бы ни на чём — так и случилось, пока не поймали.
+                let head = frame.get(..ratatosk_wire::HEADER_LEN).expect("кадр короче заголовка");
+                !ratatosk_wire::Header::decode(head)
+                    .expect("заголовок обязан разбираться")
+                    .is_handshake()
+            }
+            _ => false,
+        })
+        .collect();
     assert!(
-        effects.is_empty(),
-        "собеседнику уже сообщили; перезапуск — не повод сообщать снова: {effects:?}"
+        receipts.is_empty(),
+        "собеседнику уже сообщили; перезапуск — не повод сообщать снова: {receipts:?}"
     );
 }
 
@@ -1721,4 +1743,146 @@ fn every_rung_is_named_at_startup() {
             "ступень {transport:?} не названа при подъёме: {effects:?}"
         );
     }
+}
+
+/// Карточка собеседника, чей `IK` **больше** нашего (§8.5).
+///
+/// Зачинщика симметричных условий §8.5 выбирает порядок ключей: меньший
+/// начинает рукопожатие, больший ждёт чужого. Обе наши личности здесь
+/// случайные (`Identity::generate`), так что проверка, не закрепившая
+/// порядок, проходила бы или падала по монетке — а такая и есть худший
+/// вид проверки: на чужой машине она краснеет без причины.
+fn peer_card_above(our_ik: &[u8; 32]) -> (Vec<u8>, [u8; 32]) {
+    for _ in 0..1_000 {
+        let peer = Identity::generate();
+        if peer.public().ik <= *our_ik {
+            continue;
+        }
+        // **С onion-адресом**, в отличие от `peer_card`: §8.5 начинает
+        // рукопожатие той же ступенью, в которой жила сессия, и ступень
+        // спрашивается у очереди §5.4. У собеседника без единого адреса
+        // очередь не предлагает ничего — и проверка на возраст сессии
+        // зеленела бы от того, что рукопожатию просто некуда идти.
+        let card = ContactCard {
+            ik: peer.public().ik,
+            sk: peer.public().sk,
+            onion: "abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuv.onion".to_owned(),
+            chatmail: String::new(),
+            display_name: "собеседник".to_owned(),
+            version: 1,
+            ygg: Vec::new(),
+            nostr: Vec::new(),
+            nostr_relays: Vec::new(),
+        };
+        return (card.encode().expect("карточка кодируется"), card.ik);
+    }
+    panic!("тысяча случайных ключей — и все меньше нашего; это не случайность");
+}
+
+#[test]
+fn a_session_restored_from_disk_changes_keys_when_its_recorded_age_runs_out() {
+    // **Столбец `established_ms` до этой правки не читал никто.** Он лежал
+    // в схеме с пометкой «вход в правило §8.5», сессия переживала
+    // перезапуск — и жила дальше сколько угодно долго, потому что правила
+    // не было. Проверка здесь именно про столбец: сессия ставится на диск
+    // с возрастом, ядро поднимается с нуля и обязано сменить ключи
+    // **по записанному**, а не по тому, что видело само.
+    //
+    // Семейство выбрано почтово-onion-ное (`binding: 1`) нарочно: у него
+    // нет слышимости, значит третье условие §8.5 к нему неприменимо,
+    // и сработать может только возраст. Возьми мы локальное — проверка
+    // зеленела бы от встречи и молчала бы о сломанном возрасте.
+    let db = TempDb::new("rekeyage");
+    let db_key = Zeroizing::new([5u8; 32]);
+
+    let (card_bytes, peer_ik, session_id) = {
+        let mut store = db.open(&db_key);
+        let identity = vault::load_or_create(&mut store, &db_key).unwrap();
+        let our_ik = identity.public().ik;
+        let (card_bytes, peer_ik) = peer_card_above(&our_ik);
+        let mut engine = Engine::new(identity, store, blobs(), Box::new(OsEntropy), addresses());
+        engine
+            .step(
+                1_000,
+                Input::Command(Command::AddContact {
+                    card_bytes: card_bytes.clone(),
+                    met_in_person: true,
+                }),
+            )
+            .unwrap();
+        // Карточка без адресов — onion добавляется прямо в базу: тест
+        // про возраст сессии, а не про §4.3.
+        let session = Session::derive(Role::Initiator, peer_ik, b"transcript", b"noise", 1_000);
+        let session_id = session.session_id;
+        engine
+            .store_mut()
+            .put_session(&StoredSession {
+                session_id,
+                peer_ik,
+                binding: 1,
+                snapshot: session.export().to_vec(),
+                established_ms: 1_000,
+            })
+            .unwrap();
+        (card_bytes, peer_ik, session_id)
+    };
+    let _ = card_bytes;
+
+    let mut store = db.open(&db_key);
+    let identity = vault::load_or_create(&mut store, &db_key).unwrap();
+    let mut engine = Engine::new(identity, store, blobs(), Box::new(OsEntropy), addresses());
+    engine.restore().unwrap();
+    // Onion объявляется работающим: на устройстве это делает сам транспорт
+    // десятками секунд позже включения (§5.4), и до этого объявления
+    // очередь ступеней его не предлагает — то есть рукопожатию §8.5 было
+    // бы некуда идти, и проверка зеленела бы от отсутствия дороги.
+    engine
+        .step(1_100, Input::TransportReady { transport: ratatosk_proto::Transport::Onion })
+        .unwrap();
+    assert_eq!(engine.session_count(), 1, "сессия поднята с диска");
+    assert_eq!(
+        engine.session_for(&peer_ik, ratatosk_proto::Transport::Onion),
+        Some(session_id),
+        "и она же пошла бы на отправку"
+    );
+
+    // Шесть суток — ещё не срок. Любой шаг спрашивает §8.5, и молчание
+    // здесь — половина проверки: без него она прошла бы и у реализации,
+    // меняющей ключи на каждом шаге.
+    const SIX_DAYS_MS: u64 = 6 * 24 * 60 * 60 * 1000;
+    let early = engine.step(1_000 + SIX_DAYS_MS, Input::Timer { token: 9_999 }).unwrap();
+    assert!(
+        !early.iter().any(|e| matches!(e, ratatosk_core::Effect::Send { .. })),
+        "шесть суток — не семь: менять ключи рано: {early:?}"
+    );
+
+    // А вот теперь срок вышел — и ядро начинает рукопожатие само,
+    // без отправки сообщения.
+    const SEVEN_DAYS_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+    let due = engine.step(1_000 + SEVEN_DAYS_MS, Input::Timer { token: 9_998 }).unwrap();
+    let handshakes = due
+        .iter()
+        .filter(|effect| match effect {
+            ratatosk_core::Effect::Send { frame, .. } => {
+                let head = frame.get(..ratatosk_wire::HEADER_LEN).expect("кадр короче заголовка");
+                ratatosk_wire::Header::decode(head)
+                    .expect("заголовок обязан разбираться")
+                    .is_handshake()
+            }
+            _ => false,
+        })
+        .count();
+    assert_eq!(handshakes, 1, "семь суток на диске — ждём полного рукопожатия: {due:?}");
+
+    // **И ровно одно.** Собеседник не ответил — его и нет, — а условие §8.5
+    // от этого верным быть не перестало. Спрашивай правило каждым шагом,
+    // и ядро звало бы в пустоту десятки раз в секунду: кадры в сеть,
+    // радио из сна, у получателя (когда он вернётся) — гора повторов
+    // рукопожатия. Поэтому спрошенное однажды не спрашивается снова;
+    // следующий повод будет у первого же сообщения.
+    let again = engine.step(1_000 + SEVEN_DAYS_MS + 1_000, Input::Timer { token: 9_997 }).unwrap();
+    assert!(
+        !again.iter().any(|e| matches!(e, ratatosk_core::Effect::Send { .. })),
+        "второго рукопожатия на следующем же шаге быть не должно: {again:?}"
+    );
 }

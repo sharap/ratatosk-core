@@ -70,13 +70,13 @@ fn contact(n: u8) -> StoredContact {
         display_name: format!("контакт {n}"),
         card_version: 1,
         card_bytes: vec![n; 64],
-        verified: n % 2 == 0,
+        verified: n.is_multiple_of(2),
         created_ms: 1000,
         local_name: None,
         // Нечётные — с ключом меша, чётные без: так одна и та же
         // вспомогалка проверяет и то, что тридцать два байта доезжают
         // до диска и обратно, и то, что пустой ключ остаётся пустым.
-        ygg: if n % 2 == 0 { Vec::new() } else { vec![n; 32] },
+        ygg: if n.is_multiple_of(2) { Vec::new() } else { vec![n; 32] },
     }
 }
 

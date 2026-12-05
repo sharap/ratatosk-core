@@ -87,6 +87,80 @@ jobs:
       - name: одиночки и пары
         run: RUSTFLAGS="-D warnings" cargo hack check --feature-powerset --depth 2 --workspace --no-dev-deps
 
+  msrv:
+    name: заявленный минимум компилятора
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # `rust-version` в Cargo.toml — обещание, и до 5 декабря 2026
+      # его не проверяло ничто: `rust-toolchain.toml` закрепляет не
+      # версию, а канал (`stable`), то есть прогон шёл на самом свежем
+      # компиляторе. README при этом писал «закрепляет версию».
+      # Обещание, которое никто не проверяет, ломается молча — и сломалось:
+      # стояло 1.85, а `cargo +1.85 check` отказывается сразу, потому что
+      # сорок семь пакетов в графе требуют 1.91. Число в Cargo.toml теперь
+      # замерено, а не выбрано, и держит его эта работа.
+      #
+      # Версия выписана здесь и в Cargo.toml дважды, и это нарочно:
+      # `cargo +<версия>` не умеет читать `rust-version`. Разъедутся они —
+      # покраснеет либо эта работа (минимум ниже заявленного), либо
+      # проверка станет слабее заявленного молча; второе страшнее, поэтому
+      # при подъёме `rust-version` правятся **обе** строки.
+      #
+      # `check`, а не `test`: дев-зависимости вправе требовать больше —
+      # обещание про библиотеку, а не про её проверки.
+      - name: тулчейн 1.91
+        run: rustup toolchain install 1.91 --profile minimal
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: зависимости для признака bt
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+
+      - name: сборка минимумом
+        run: cargo +1.91 check --workspace --all-features
+
+  fuzz:
+    name: фаззинг
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # §16 требует фаззинг «с первого дня, в CI». Цели были написаны
+      # и описаны в TESTING.md §10 с первого дня, а в CI их не звал
+      # никто — то есть требование выполнялось на словах. Шестьдесят
+      # секунд на цель: это не поиск, а сторож. Он ловит то, что ломает
+      # разбор **сразу** — ровно класс ошибок, который правка вносит
+      # и который виден на первых тысячах входов.
+      #
+      # nightly обязателен: `cargo-fuzz` стоит на `-Z sanitizer`.
+      # Отсюда и `fuzz` отдельным рабочим пространством (`exclude`
+      # в Cargo.toml) — в обычный `cargo build --workspace` цели
+      # не тянутся.
+      - name: nightly
+        run: rustup toolchain install nightly --profile minimal
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+
+      # Входы, найденные прогоном, уезжают артефактом: без них падение
+      # в CI — строка в журнале, по которой ничего не воспроизвести.
+      - name: три цели по минуте
+        run: |
+          for target in frame_parse cbor_decode contact_card; do
+            cargo +nightly fuzz run "$target" -- -max_total_time=60
+          done
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: входы-фаззера
+          path: fuzz/artifacts/
+
   deny:
     name: состав криптостека
     runs-on: ubuntu-latest

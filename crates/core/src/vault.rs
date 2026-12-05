@@ -17,7 +17,7 @@ use ratatosk_crypto::identity::SEED_LEN;
 use ratatosk_crypto::onion::ONION_SEED_LEN;
 use ratatosk_crypto::{kdf, labels, storage_key, Identity, OnionKey};
 use ratatosk_store::{
-    SqliteStore, Store, StoreError, META_DB_SALT, META_IDENTITY_SEED, META_ONION_KEY,
+    SqliteStore, Store, StoreError, META_DB_KDF, META_DB_SALT, META_IDENTITY_SEED, META_ONION_KEY,
 };
 use zeroize::Zeroizing;
 
@@ -36,6 +36,18 @@ const ONION_AAD: &[u8] = b"meta.onion_key";
 
 /// Ключ в служебной таблице: `db_key`, лежащий **открыто**, когда защиты нет.
 const META_PLAIN_DB_KEY: &str = "db_key_plain";
+
+/// Параметры Argon2id, которыми выводился `db_key`, пока база о них
+/// не говорила (`store::META_DB_KDF` появился 5 декабря 2026).
+///
+/// Числа повторены здесь **намеренно**, а не взяты из
+/// `storage_key::KdfParams::default()`. Это не дубль, а другая величина:
+/// умолчание — то, чем заводится новая база, и его можно менять, а это —
+/// то, чем уже выведены ключи у баз без записи, и оно неизменно навсегда.
+/// Возьми мы здесь умолчание, первая же его правка заперла бы все такие
+/// базы — ровно та поломка, из-за которой запись и появилась.
+const KDF_BEFORE_THE_RECORD: storage_key::KdfParams =
+    storage_key::KdfParams { memory_kib: 65536, iterations: 3, parallelism: 1 };
 
 /// Разделители назначений внутри одного контекста деривации.
 ///
@@ -105,8 +117,31 @@ pub fn open_encrypted(
     path: &Path,
     unlock: Unlock<'_>,
 ) -> Result<(SqliteStore, Zeroizing<[u8; 32]>), EngineError> {
+    open_encrypted_with(path, unlock, storage_key::KdfParams::default())
+}
+
+/// То же, но с другими параметрами Argon2id для **новой** базы.
+///
+/// Нужно ради проверяемости, и ничего кроме: обещание «параметры берутся
+/// из базы, а не из сборки» иначе не показать красным — чтобы его нарушить,
+/// нужна база, заведённая числами, отличными от нынешнего умолчания,
+/// а подменить умолчание во время прогона нечем.
+///
+/// У базы, где параметры уже записаны, этот довод ничего не меняет:
+/// записанное всегда главнее.
+fn open_encrypted_with(
+    path: &Path,
+    unlock: Unlock<'_>,
+    fresh_params: storage_key::KdfParams,
+) -> Result<(SqliteStore, Zeroizing<[u8; 32]>), EngineError> {
     let mut probe = SqliteStore::open(path, Zeroizing::new([0u8; 32]))?;
     probe.migrate()?;
+
+    // Спрашивается **до** `salt_of`, потому что тот соль заводит: после него
+    // новая база и старая выглядят одинаково. Соль и есть признак — она
+    // появляется при первом открытии и живёт, пока живёт база.
+    let params_for_a_missing_record =
+        if probe.meta(META_DB_SALT)?.is_some() { KDF_BEFORE_THE_RECORD } else { fresh_params };
 
     // Соль одна на базу и общая для всех способов: заведи мы её по соли
     // на способ, смена способа означала бы другой `db_key` при том же PIN —
@@ -114,7 +149,8 @@ pub fn open_encrypted(
     let db_key = match unlock {
         Unlock::Pin(pin) => {
             let salt = salt_of(&mut probe)?;
-            storage_key::derive_from_pin(pin, &salt, storage_key::KdfParams::default())?
+            let params = kdf_params_of(&mut probe, params_for_a_missing_record)?;
+            storage_key::derive_from_pin(pin, &salt, params)?
         }
         // Argon2id здесь не нужен и был бы вредом: секрет устройства — это
         // 32 байта из CSPRNG, перебирать их бессмысленно, а полсекунды
@@ -125,8 +161,8 @@ pub fn open_encrypted(
         }
         Unlock::PinAndDevice { pin, device } => {
             let salt = salt_of(&mut probe)?;
-            let from_pin =
-                storage_key::derive_from_pin(pin, &salt, storage_key::KdfParams::default())?;
+            let params = kdf_params_of(&mut probe, params_for_a_missing_record)?;
+            let from_pin = storage_key::derive_from_pin(pin, &salt, params)?;
             kdf::derive_concat(
                 labels::DEVICE_KEY,
                 &[TAG_PIN_AND_DEVICE, &from_pin[..], device, &salt],
@@ -154,6 +190,36 @@ fn salt_of<S: Store>(store: &mut S) -> Result<[u8; storage_key::SALT_LEN], Engin
     salt.as_slice()
         .try_into()
         .map_err(|_| StoreError::Backend("соль в базе испорчена".into()).into())
+}
+
+/// Параметры Argon2id этой базы: читаются или записываются при первом
+/// открытии (`store::META_DB_KDF` — там же разбор, почему они в базе).
+///
+/// **У базы, заведённой до появления этой записи, её нет**, и подставлять
+/// туда нынешнее умолчание нельзя: сменится умолчание — и запись соврёт,
+/// заперев ровно ту базу, ради которой всё это и сделано. Поэтому
+/// у отсутствующей записи своё значение, [`KDF_BEFORE_THE_RECORD`], —
+/// те числа, которыми ключ выводился, пока записи не было.
+///
+/// Испорченная запись — отказ, а не умолчание. Вывести ключ умолчанием
+/// поверх других записанных чисел значит сказать человеку «PIN не тот»
+/// там, где PIN тот.
+///
+/// Способы без PIN сюда не заходят вовсе, и отсюда вопрос, который
+/// выглядит дырой, но ею не является: у базы, заведённой `Device`,
+/// соль есть, а записи о числах нет — значит при открытии её
+/// `PinAndDevice` взялись бы «числа до записи», а не нынешнее умолчание.
+/// Случай недостижим: материал у способов разный (`TAG_DEVICE` против
+/// `TAG_PIN_AND_DEVICE`), сменить способ у заведённой базы нельзя —
+/// `db_key` вышел бы другой, и переписка стала бы нечитаемой. База
+/// открывается тем способом, которым заведена.
+fn kdf_params_of<S: Store>(
+    store: &mut S,
+    fallback: storage_key::KdfParams,
+) -> Result<storage_key::KdfParams, EngineError> {
+    let bytes = read_or_create(store, META_DB_KDF, || fallback.encode().to_vec())?;
+    storage_key::KdfParams::decode(&bytes)
+        .ok_or_else(|| StoreError::Backend("параметры вывода ключа в базе испорчены".into()).into())
 }
 
 /// Открывает ли этот PIN эту базу — **ничего не меняя**.
@@ -212,7 +278,20 @@ pub fn accepts_pin(path: &Path, pin: &str) -> Result<bool, EngineError> {
     };
     let Ok(Some(sealed)) = probe.meta(META_IDENTITY_SEED) else { return Ok(false) };
 
-    let db_key = storage_key::derive_from_pin(pin, &salt, storage_key::KdfParams::default())?;
+    // Параметры — из базы, как и при обычном открытии, иначе этот путь
+    // отвечал бы «не тот PIN» на базу, заведённую другими числами.
+    // Записи нет — значит база старше записи: [`KDF_BEFORE_THE_RECORD`].
+    // Записать её здесь нельзя и не нужно: открытие только на чтение.
+    let params = match probe.meta(META_DB_KDF) {
+        Ok(Some(bytes)) => {
+            let Some(params) = storage_key::KdfParams::decode(&bytes) else { return Ok(false) };
+            params
+        }
+        Ok(None) => KDF_BEFORE_THE_RECORD,
+        Err(_) => return Ok(false),
+    };
+
+    let db_key = storage_key::derive_from_pin(pin, &salt, params)?;
     Ok(storage_key::open_field(&db_key, SEED_AAD, &sealed).is_ok())
 }
 
@@ -538,4 +617,123 @@ mod tests {
         assert!(!accepts_pin(&path, "").unwrap());
         forget(&path);
     }
+
+    /// Слабые числа ради скорости прогона: вывод с 64 МиБ стоит около
+    /// полусекунды, а проверкам ниже нужны не числа, а то, **откуда** они
+    /// взялись. Argon2 требует памяти не меньше восьми КиБ на поток.
+    const WEAK: storage_key::KdfParams =
+        storage_key::KdfParams { memory_kib: 8, iterations: 1, parallelism: 1 };
+
+    #[test]
+    fn a_base_opens_with_the_argon2_numbers_it_was_made_with_not_the_build_s() {
+        // Обещание: параметры принадлежат базе. Без него правка умолчания
+        // в `crypto/storage_key.rs` запирала бы все заведённые базы молча —
+        // «PIN не тот» вместо «числа сменились», и различить нечем.
+        //
+        // База ниже заведена слабыми числами, а открывается обычным путём,
+        // то есть сборкой с умолчанием 64 МиБ. Совпадение отпечатка значит,
+        // что `db_key` вышел тот же, а он выходит тот же только из чисел
+        // самой базы.
+        let path = temp_db("kdf-remembered");
+        let made = {
+            let (mut store, db_key) =
+                open_encrypted_with(&path, Unlock::Pin("1111"), WEAK).unwrap();
+            load_or_create(&mut store, &db_key).unwrap().fingerprint()
+        };
+
+        let (mut store, db_key) = open_encrypted(&path, Unlock::Pin("1111")).unwrap();
+        assert_eq!(
+            load_or_create(&mut store, &db_key).unwrap().fingerprint(),
+            made,
+            "открыть базу обязаны её числа, а не умолчание сборки"
+        );
+        drop(store);
+
+        // И перебор скрытых аккаунтов — тем же путём: он открывает базу
+        // только на чтение и до этой правки звал умолчание прямо.
+        assert!(accepts_pin(&path, "1111").unwrap(), "свой PIN открывает и перебором");
+        assert!(!accepts_pin(&path, "2222").unwrap(), "чужой — нет");
+        forget(&path);
+    }
+
+    #[test]
+    fn a_base_made_before_the_record_opens_after_the_default_has_changed() {
+        // Вторая половина того же обещания, и без неё первая бесполезна:
+        // у баз, заведённых до 5 декабря 2026, записи о числах нет вовсе,
+        // и подставить туда нынешнее умолчание значит запереть именно их.
+        //
+        // Такая база собирается здесь руками — ровно как её собирала прежняя
+        // сборка: соль есть, записи нет.
+        let path = temp_db("kdf-before-record");
+        let salt = [9u8; storage_key::SALT_LEN];
+        let made = {
+            {
+                let mut probe = SqliteStore::open(&path, Zeroizing::new([0u8; 32])).unwrap();
+                probe.migrate().unwrap();
+                probe.put_meta(META_DB_SALT, &salt).unwrap();
+            }
+            let db_key =
+                storage_key::derive_from_pin("1111", &salt, KDF_BEFORE_THE_RECORD).unwrap();
+            let mut store = open_with_key(&path, Zeroizing::new(*db_key)).unwrap();
+            load_or_create(&mut store, &db_key).unwrap().fingerprint()
+        };
+        assert!(
+            SqliteStore::open(&path, Zeroizing::new([0u8; 32]))
+                .unwrap()
+                .meta(META_DB_KDF)
+                .unwrap()
+                .is_none(),
+            "база собрана без записи о числах — иначе проверка ни о чём"
+        );
+
+        // Сборка, у которой умолчание уже другое.
+        let (mut store, db_key) = open_encrypted_with(&path, Unlock::Pin("1111"), WEAK).unwrap();
+        assert_eq!(
+            load_or_create(&mut store, &db_key).unwrap().fingerprint(),
+            made,
+            "базу без записи открывают числа, которыми она заведена"
+        );
+        drop(store);
+        assert!(accepts_pin(&path, "1111").unwrap(), "и перебором тоже");
+        forget(&path);
+    }
+
+    #[test]
+    fn a_spoiled_argon2_record_is_refused_instead_of_passing_for_a_wrong_pin() {
+        // Запись лежит открыто, значит её может испортить и сбой файла,
+        // и чужая рука. Вывести ключ умолчанием поверх других записанных
+        // чисел — сказать человеку «PIN не тот» там, где PIN тот.
+        let path = temp_db("kdf-spoiled");
+        {
+            let (mut store, db_key) =
+                open_encrypted_with(&path, Unlock::Pin("1111"), WEAK).unwrap();
+            load_or_create(&mut store, &db_key).unwrap();
+        }
+        {
+            let mut store = SqliteStore::open(&path, Zeroizing::new([0u8; 32])).unwrap();
+            store.put_meta(META_DB_KDF, "ерунда".as_bytes()).unwrap();
+        }
+
+        assert!(
+            open_encrypted(&path, Unlock::Pin("1111")).is_err(),
+            "испорченная запись — отказ, а не вывод умолчанием"
+        );
+        assert!(
+            !accepts_pin(&path, "1111").unwrap(),
+            "и перебору она не «тот PIN»: отличать порчу от чужого файла там нечем"
+        );
+        forget(&path);
+    }
+
+    // Чего эти три проверки **не** стерегут:
+    //
+    // * что сами числа подобраны верно. Замер на слабом устройстве остаётся
+    //   задачей (`crypto/storage_key.rs`), и ни один тест его не заменит;
+    // * способы `Device` и `Nothing`: Argon2id в них не участвует вовсе,
+    //   и записи о числах у такой базы может не быть никогда;
+    // * обёртку архива. Там свои три числа в своём формате
+    //   (`store/archive.rs`), и проверки на них лежат рядом с ним;
+    // * что человеку сказано **что именно** не так. Наружу едет
+    //   `StoreError::Backend` с текстом, то есть `Internal` по §13.3:
+    //   испорченная запись — не то, с чем человеку есть что делать.
 }

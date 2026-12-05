@@ -3936,14 +3936,14 @@ checksum = "a611d15b50743feb4c76b7d03edcb0e64f399c26961e4efe6975bc398be6aa3d"
 
 [[package]]
 name = "ratatosk-bindgen"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "uniffi",
 ]
 
 [[package]]
 name = "ratatosk-codec"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "ciborium",
  "data-encoding",
@@ -3955,7 +3955,7 @@ dependencies = [
 
 [[package]]
 name = "ratatosk-core"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "proptest",
  "rand_core 0.6.4",
@@ -3975,14 +3975,14 @@ dependencies = [
 
 [[package]]
 name = "ratatosk-crdt"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "ratatosk-crypto"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "argon2",
  "blake3",
@@ -4005,7 +4005,7 @@ dependencies = [
 
 [[package]]
 name = "ratatosk-ffi"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "paranoid-android",
  "ratatosk-codec",
@@ -4023,7 +4023,7 @@ dependencies = [
 
 [[package]]
 name = "ratatosk-lab"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "data-encoding",
@@ -4040,7 +4040,7 @@ dependencies = [
 
 [[package]]
 name = "ratatosk-proto"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "data-encoding",
  "ratatosk-codec",
@@ -4053,14 +4053,14 @@ dependencies = [
 
 [[package]]
 name = "ratatosk-sim"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "ratatosk-crdt",
 ]
 
 [[package]]
 name = "ratatosk-store"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "ratatosk-codec",
  "ratatosk-crdt",
@@ -4073,7 +4073,7 @@ dependencies = [
 
 [[package]]
 name = "ratatosk-transport"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "arti-client",
  "async-imap",
@@ -4105,7 +4105,7 @@ dependencies = [
 
 [[package]]
 name = "ratatosk-wire"
-version = "0.1.0"
+version = "0.5.0"
 
 [[package]]
 name = "rcgen"
